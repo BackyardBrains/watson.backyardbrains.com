@@ -66,6 +66,7 @@ def main() -> int:
                 "iat": now,
                 "exp": now + 600,
                 "permissions": ["watson:access"],
+                "azp": ca.CLIENT_ID,
             }
             claims.update(over)
             claims = {k: v for k, v in claims.items() if v is not None}
@@ -89,6 +90,7 @@ def main() -> int:
             bad = client.post("/connector/register", json={"redirect_uris": ["https://evil.example/cb"]})
             assert bad.status_code == 400, bad.text
             assert client.post("/connector/register", json={}).status_code == 400
+            assert client.post("/connector/register", json=["x"]).status_code == 400
 
             # Authorize: goes to the BYB login for this API
             r = client.get(
@@ -128,6 +130,9 @@ def main() -> int:
                 ("expired", token(exp=int(time.time()) - 3600)),
                 ("other issuer", token(iss="https://evil.auth0.com/")),
                 ("garbage", "not-a-jwt"),
+                ("other BYB app", token(azp="XBgVrhllXZi1IR3o3TiFAI6nFgwU8CYU")),
+                ("no client", token(azp=None)),
+                ("machine token", token(gty="client-credentials")),
             ]:
                 resp = call(bad_tok)
                 assert resp.status_code == 401, (label, resp.status_code, resp.text)
@@ -146,6 +151,17 @@ def main() -> int:
             )
             assert called.status_code == 200, called.text
             assert "Invalid or missing privateKey" not in called.text, called.text
+            # Control: the same call on /mcp without a key does hit the key check,
+            # so the assertion above can tell the two apart.
+            plain = client.post("/mcp/", json=INIT, headers=MCP_HEADERS)
+            psid = {**MCP_HEADERS, "mcp-session-id": plain.headers["mcp-session-id"]}
+            client.post("/mcp/", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=psid)
+            refused = client.post(
+                "/mcp/",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_links", "arguments": {}}},
+                headers=psid,
+            )
+            assert "Invalid or missing privateKey" in refused.text, refused.text
 
             # The shared key still works on the connector, and /mcp is unchanged
             assert call("test-secret").status_code == 200

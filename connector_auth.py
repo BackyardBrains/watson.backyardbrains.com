@@ -68,6 +68,8 @@ def validate_token(token: str) -> dict[str, Any]:
         raise TokenRejected(f"invalid token: {type(exc).__name__}") from exc
     if claims.get("iss") not in ISSUERS:
         raise TokenRejected("invalid token: issuer")
+    if claims.get("azp") != CLIENT_ID or claims.get("gty") == "client-credentials":
+        raise TokenRejected("invalid token: not issued to the Watson connector")
     if PERMISSION not in (claims.get("permissions") or []):
         raise TokenRejected("this account does not have Watson access")
     return claims
@@ -139,7 +141,11 @@ async def register(request: Request):
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        body = {}
     asked = body.get("redirect_uris") or []
+    if not isinstance(asked, list):
+        asked = []
     if not asked or any(uri not in ALLOWED_REDIRECTS for uri in asked):
         return JSONResponse(
             {"error": "invalid_redirect_uri", "error_description": "Only Claude's connector callback is allowed."},
