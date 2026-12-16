@@ -568,7 +568,7 @@ MCP_INSTRUCTIONS = (
     "or other link unless he names it; 'Cortex' is his dashboard at cortex.backyardbrains.com; "
     "'release' means merge, deploy and verify live. Email drafts go in his Gmail drafts. "
     "When he says a Today item is done, snoozed or decided, record it with answer_today_item. "
-    "Save decisions, corrections and outcomes with post_inbox. "
+    "To open a capture by its ID, use get_capture. Save decisions, corrections and outcomes with post_inbox. "
     "If a Watson call fails, tell him; do not answer as if Watson had been read."
 )
 mcp = FastMCP("Watson", instructions=MCP_INSTRUCTIONS)
@@ -634,6 +634,31 @@ def search_memory(
         "captures": search_captures(q=q, limit=max(1, min(int(limit), 200)), include_quarantined=include_quarantined),
         "include_quarantined": include_quarantined,
     }
+
+
+@mcp.tool(annotations=READ_ONLY, meta=META_SAFE)
+def get_capture(
+    capture_id: int | None = None,
+    capture_ids: list[int] | None = None,
+    privateKey: str | None = None,
+) -> dict:
+    """Open Watson captures by ID, for example when Greg says "open capture 115738" or a record cites
+    capture IDs. Pass capture_id for one or capture_ids for up to 20. Returns each capture's full text
+    (raw_content), project, source, dates and status. Check memory_status and superseded_by_capture_id:
+    a superseded or quarantined capture is returned but may be out of date."""
+    _verify_private_key(privateKey)
+    if not USE_MEMORY_API:
+        raise ValueError("get_capture requires USE_MEMORY_API=true")
+    ids = list(capture_ids or [])
+    if capture_id is not None:
+        ids.insert(0, capture_id)
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        raise ValueError("Pass capture_id or capture_ids")
+    if len(ids) > 20:
+        raise ValueError("At most 20 capture IDs per call")
+    from memory_client import get_captures
+    return {"captures": get_captures(ids)}
 
 
 @mcp.tool(annotations=READ_ONLY, meta=META_SAFE)
