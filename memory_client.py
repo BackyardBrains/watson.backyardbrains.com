@@ -721,6 +721,37 @@ def search_captures(q: str = "", limit: int = 10, include_quarantined: bool = Fa
     return visible[:requested]
 
 
+CAPTURE_FIELDS = (
+    "capture_id", "project_slug", "source", "created_at", "observed_at", "revision",
+    "memory_status", "superseded_by_capture_id", "historical_until_verified", "raw_content",
+)
+
+
+def get_captures(capture_ids: list[int]) -> list[dict]:
+    """Fetch captures by ID, in the order asked. Quarantined or superseded captures are
+    still returned, marked, because the caller named them."""
+    out: list[dict] = []
+    for raw_id in capture_ids:
+        try:
+            cid = int(raw_id)
+        except (TypeError, ValueError):
+            out.append({"capture_id": raw_id, "found": False, "error": "not a capture ID"})
+            continue
+        try:
+            capture = _get(f"/v1/captures/{cid}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                out.append({"capture_id": cid, "found": False, "error": "no capture with this ID"})
+                continue
+            raise
+        row = {k: capture.get(k) for k in CAPTURE_FIELDS}
+        row["capture_id"] = capture.get("capture_id") or capture.get("id") or cid
+        row["found"] = True
+        row["watson_status"] = QUALITY_STORE.status_for(capture)
+        out.append(row)
+    return out
+
+
 def get_memory_context(q: str = '', project_slug: str | None = None, client: str = 'watson') -> dict:
     params={'q':q,'client':client}
     if project_slug:params['project_slug']=project_slug

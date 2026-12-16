@@ -8,5 +8,6 @@ python3 tests/test_task_answers.py
 python3 tests/test_share_publish.py
 python3 tests/test_right_brain_tool.py
 python3 tests/test_connector_auth.py
+python3 tests/test_get_capture.py
 export WATSON_GIT_SHA="$(git rev-parse HEAD)"
 docker compose up -d --build
