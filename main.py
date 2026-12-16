@@ -2,6 +2,7 @@
 Watson API — ontology read + inbox write for LLM access.
 Base: https://watson.backyardbrains.com
 Auth: REST: ?secret= ; MCP: pass privateKey as tool param, or Authorization: Bearer <API_SECRET> / X-API-Key.
+claude.ai connector: /connector/mcp with a BYB Auth0 sign-in (see connector_auth.py).
 
 When USE_MEMORY_API=true, ontology and inbox come from memory.backyardbrains.com.
 Links stay in JSON-LD (memory-api does not store links yet).
@@ -22,6 +23,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+import anyio
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from fastapi import FastAPI, Depends, HTTPException, Query
@@ -31,6 +33,7 @@ from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
+import connector_auth
 from background_queue import build_queue
 from watson_ideas import WatsonIdeaStore
 
@@ -1123,6 +1126,8 @@ class HeaderAuthMiddleware(BaseHTTPMiddleware):
     _AUTH_PATHS = ("/mcp", "/playground/")
 
     async def dispatch(self, request: Request, call_next):
+        if connector_auth.is_connector_path(request.url.path):
+            return await self._connector(request, call_next)
         if any(request.url.path.startswith(p) for p in self._AUTH_PATHS):
             expected = EXPECTED_SECRET()
             if expected:
@@ -1144,6 +1149,25 @@ class HeaderAuthMiddleware(BaseHTTPMiddleware):
                         _mcp_header_auth_valid.reset(tok)
         return await call_next(request)
 
+    async def _connector(self, request: Request, call_next):
+        """claude.ai connector: Auth0 token (or the shared key) in the Authorization header only."""
+        auth = request.headers.get("authorization") or ""
+        if not auth.startswith("Bearer "):
+            return connector_auth.unauthorized("Sign in with your BYB account", invalid_token=False)
+        token = auth[7:].strip()
+        expected = EXPECTED_SECRET()
+        if not (expected and token == expected):
+            try:
+                await anyio.to_thread.run_sync(connector_auth.validate_token, token)
+            except connector_auth.TokenRejected as exc:
+                return connector_auth.unauthorized(str(exc), invalid_token=True)
+        connector_auth.rewrite_to_mcp(request.scope)
+        tok = _mcp_header_auth_valid.set(True)
+        try:
+            return await call_next(request)
+        finally:
+            _mcp_header_auth_valid.reset(tok)
+
 
 app = FastAPI(
     title="Watson API",
@@ -1151,6 +1175,7 @@ app = FastAPI(
     lifespan=mcp_app.lifespan,
 )
 app.add_middleware(HeaderAuthMiddleware)
+app.include_router(connector_auth.router)
 # Register REST routes on main app
 app.get("/")(root)
 app.get("/summary", dependencies=[Depends(verify_secret)])(summary)
