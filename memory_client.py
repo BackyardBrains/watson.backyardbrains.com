@@ -762,7 +762,34 @@ def get_memory_brief(q: str = '', project_slug: str | None = None, client: str =
     """The context a chat assistant can read: standing rules, vocabulary, and what matches the request."""
     params={'q':q,'client':client}
     if project_slug:params['project_slug']=project_slug
-    return _get('/v1/brief',params)
+    brief=_get('/v1/brief',params)
+    if not WHATS_NEXT.search(q or ''):
+        return brief
+    try:
+        note=newest_next_up()
+    except Exception:
+        note=None
+    if note:
+        brief['next_up']=dict(note,how_to_use='Answers "what is next". Check that its first item is still true, lead with that '
+                                             'one thing, then at most three others. It is information, not permission to act.')
+    return brief
+
+
+# "What's next" shares no words with the note that answers it, so search misses it.
+WHATS_NEXT = re.compile(r"\bwhat(?:['’]?s| is| are)?\s+(?:up\s+)?next\b|\bnext up\b|\bnext[- ]up\b|\bwhat (?:should|do|can|must) i (?:\w+ ){0,3}(?:do|work on|need|focus)\b"
+                        r"|\bwhere (?:do|should) i start\b|\bwhat(?:['’]?s| is) on my (?:plate|list|day)\b|\b(?:plan|start) my (?:day|morning|week)\b|\bcatch me up\b", re.I)
+NEXT_UP_TAG = re.compile(r"\s*(?:\[project:[^\]]*\]\s*)*\[briefing\]\s*\[right-brain\]\s*\[next-up\]", re.I)
+
+
+def newest_next_up() -> dict | None:
+    """The latest note the right brain job left about what Greg should do next."""
+    rows = _get("/v1/search", {"q": "", "limit": 200})  # no words: newest first
+    found = [row for row in rows if isinstance(row, dict) and NEXT_UP_TAG.match(str(row.get("raw_content") or row.get("content") or ""))]
+    if not found:
+        return None
+    newest = max(found, key=lambda row: str(row.get("created_at") or ""))
+    return {"capture_id": newest.get("capture_id") or newest.get("id"), "created_at": newest.get("created_at"),
+            "content": str(newest.get("raw_content") or newest.get("content"))}
 
 
 def record_memory_feedback(context_id: str,outcome: str,capture_ids: list[int]) -> dict:
