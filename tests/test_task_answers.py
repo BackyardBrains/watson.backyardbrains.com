@@ -405,6 +405,12 @@ def main() -> int:
         actions, hidden = shown()
         assert hidden == {"FYI: HHD wire is waiting on BofA": "label reads as no action for Greg"}, (actions, hidden)
 
+        # --- A choice reaches the page with its question and options.
+        card = {"question": "What counts as a pass?", "options": ["21 of 30 (recommended)", "24 of 30"], "input": "singleChoice"}
+        memory.snapshot = red_packet([{"label": "Choose the pass bar", "project": "byb-ops", "decision_card": card}, {"label": "Send the form", "project": "byb-ops"}])
+        rows = mc.get_summary()["recommended_now"]
+        assert rows[0]["decision_card"] == card and "decision_card" not in rows[1], rows
+
         # --- Nothing past the limit disappears without a trace.
         memory.snapshot = red_packet([{"label": f"Send report {n}", "project": "byb-ops"} for n in range(1, 8)])
         actions, hidden = shown()

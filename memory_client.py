@@ -1389,6 +1389,8 @@ def dashboard_action_recommendations(
                 "effort": _string_field(item, "effort") or None,
                 "evidence": _string_field(item, "evidence") or None,
                 "dashboard_block": title,
+                # A choice Greg can answer on the page: the question and its options.
+                **({"decision_card": item["decision_card"]} if isinstance(item.get("decision_card"), dict) else {}),
             })
     return rows
 

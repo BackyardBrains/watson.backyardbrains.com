@@ -9,7 +9,7 @@ this program can only do what is listed below. It cannot send email, run other
 commands, read files, or change a project's lifecycle.
 
 Reads:   today, tasks, task, projects, project, brief, search, capture,
-         mail-search, mail-thread, mail-drafts, calendar
+         mail-search, mail-thread, mail-drafts, outbox, calendar
 Writes:  task-new, task-update, answer, note, project-status, mail-draft,
          share, dashboard
 
@@ -29,11 +29,14 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import make_msgid
+from email.utils import getaddresses, make_msgid
+from html import unescape
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 WATSON_URL = os.environ.get("RB_WATSON_URL", "http://127.0.0.1:8080")
 MEMORY_URL = os.environ.get("RB_MEMORY_URL", "http://127.0.0.1:8002")
@@ -41,12 +44,16 @@ WATSON_ENV = Path(os.environ.get("RB_WATSON_ENV", "/var/www/watson.backyardbrain
 MEMORY_CLIENT_DIR = os.environ.get("RB_MEMORY_CLIENT_DIR", "/root/.local/share/byb-memory")
 SHARE_ROOT = os.environ.get("RB_SHARE_ROOT", "/var/www/share.backyardbrains.com")
 RUN_LOG = os.environ.get("RB_RUN_LOG", "")
+# Every draft rb saved, so it can improve its own drafts and never touch Greg's.
+DRAFT_LOG = os.environ.get("RB_DRAFT_LOG", "/var/lib/byb/right-brain/drafts.jsonl")
 DRY_RUN = os.environ.get("RB_DRY_RUN", "") not in ("", "0", "false", "no")
 SOURCE = "server-claude"
 ACTOR = "right-brain (server Claude)"
 DASHBOARD_SOURCE_REF = "server-claude:right-brain"
 GREG_ADDRESS = "gagegreg@backyardbrains.com"
 MAX_OUTPUT_CHARS = 14000
+MAX_OUTBOX_CHARS = 26000
+DETROIT = ZoneInfo("America/Detroit")
 MAX_RED_ITEMS = 3
 TASK_STATUSES = {"open", "in_progress", "blocked", "done", "dropped"}
 ANSWERS = {"done", "snoozed", "reopen"}
@@ -160,10 +167,10 @@ def log(verb: str, detail: dict[str, Any]) -> None:
         handle.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "verb": verb, "dry_run": DRY_RUN, **detail}, default=str) + "\n")
 
 
-def emit(value: Any) -> None:
+def emit(value: Any, limit: int = MAX_OUTPUT_CHARS) -> None:
     text = value if isinstance(value, str) else json.dumps(value, indent=1, default=str, ensure_ascii=False)
-    if len(text) > MAX_OUTPUT_CHARS:
-        text = text[:MAX_OUTPUT_CHARS] + f"\n… cut at {MAX_OUTPUT_CHARS} characters; narrow the request."
+    if len(text) > limit:
+        text = text[:limit] + f"\n… cut at {limit} characters; narrow the request."
     print(text)
 
 
@@ -262,14 +269,29 @@ def _headers(message: dict[str, Any]) -> dict[str, str]:
     return {h["name"].lower(): h["value"] for h in (message.get("payload") or {}).get("headers", [])}
 
 
-def _plain_body(payload: dict[str, Any]) -> str:
-    if payload.get("mimeType") == "text/plain" and (payload.get("body") or {}).get("data"):
+def _part_text(payload: dict[str, Any], mime: str) -> str:
+    if payload.get("mimeType") == mime and (payload.get("body") or {}).get("data"):
         return base64.urlsafe_b64decode(payload["body"]["data"] + "==").decode("utf-8", "replace")
     for part in payload.get("parts") or []:
-        text = _plain_body(part)
-        if text:
+        text = _part_text(part, mime)
+        if text.strip():
             return text
     return ""
+
+
+def _html_text(html: str) -> str:
+    """Readable text from an HTML email, with quoted history marked by >."""
+    html = re.sub(r"(?is)<(style|script|head)\b.*?</\1>", " ", html)
+    html = re.sub(r"(?i)<blockquote\b[^>]*>", "\n> ", html)
+    html = re.sub(r"(?i)<br\s*/?>|</(?:p|div|tr|li|h[1-6]|blockquote)>", "\n", html)
+    text = unescape(re.sub(r"<[^>]+>", " ", html)).replace("\xa0", " ")
+    return re.sub(r"\n[ \t]*(?:\n[ \t]*)+", "\n\n", re.sub(r"[ \t]+", " ", text)).strip()
+
+
+def _plain_body(payload: dict[str, Any]) -> str:
+    """The message as text. Some mail (often from phones) has only an HTML part."""
+    text = _part_text(payload, "text/plain")
+    return text if text.strip() else _html_text(_part_text(payload, "text/html"))
 
 
 def cmd_mail_search(args: argparse.Namespace) -> None:
@@ -304,9 +326,129 @@ def cmd_mail_drafts(args: argparse.Namespace) -> None:
         draft = gws("gmail", "users", "drafts", "get", params={"userId": "me", "id": item["id"], "format": "metadata"})
         headers = _headers(draft.get("message") or {})
         internal = (draft.get("message") or {}).get("internalDate")
-        drafts.append({"draft_id": item["id"], "thread_id": (draft.get("message") or {}).get("threadId"), "to": headers.get("to"), "subject": headers.get("subject"),
+        drafts.append({"draft_id": item["id"], "thread_id": (draft.get("message") or {}).get("threadId"), "to": headers.get("to"), "cc": headers.get("cc"), "subject": headers.get("subject"),
                        "saved": datetime.fromtimestamp(int(internal) / 1000, timezone.utc).isoformat(timespec="minutes") if internal else None})
     emit({"drafts": drafts})
+
+
+QUOTE_STARTS = re.compile(r"\n\s*On [^\n]{8,160}(?:\n[^\n]{0,120})?wrote:|\n-{5,} ?Forwarded message|\n>|\n-- ?\n|\n\s*Gregory Gage, Ph\.D\.|\nSent from my |\n\s*\*?From:\*? [^\n]+\n\s*\*?(?:Sent|Date):")
+PROMISE = re.compile(r"\b(?:I['’]ll|Ill|I will|[Ww]e['’]ll|[Ww]e will|I['’]?m going to|I can (?:send|get|have)|[Ll]et me (?:check|get|look|ask|see|talk|find))\b")
+BOUNCE = re.compile(r"mailer-daemon|postmaster@", re.I)
+ROBOT = re.compile(r"no-?reply|do-?not-?reply|unsubscribe|notifications?@|mailer-daemon|@calendar-server|bounce", re.I)
+
+
+def _own_words(message: dict[str, Any]) -> str:
+    """What the sender typed in this message: no quoted history, no signature."""
+    body = "\n" + _plain_body(message.get("payload") or {}).replace("\r", "")
+    text = QUOTE_STARTS.split(body, maxsplit=1)[0]
+    return " ".join(text.split())
+
+
+def _sentences(text: str, wanted: re.Pattern[str], limit: int = 2) -> list[str]:
+    found = [part.strip() for part in re.split(r"(?<=[.?!])\s+", re.sub(r"https?://\S+", "[link]", text)) if wanted.search(part)]
+    return [part if len(part) <= 200 else part[:199] + "…" for part in found[:limit]]
+
+
+def _sent_at(message: dict[str, Any]) -> datetime:
+    return datetime.fromtimestamp(int(message.get("internalDate") or 0) / 1000, DETROIT)
+
+
+def _day(moment: datetime) -> str:
+    return f"{moment:%a %b} {moment.day}"
+
+
+def _people(value: str | None) -> list[tuple[str, str]]:
+    return [(name or address, address.lower()) for name, address in getaddresses([value or ""]) if address]
+
+
+def read_outbox(threads: list[dict[str, Any]], now: datetime, days: int) -> dict[str, list[str]]:
+    """Sort Greg's recent conversations by who has to move next.
+
+    unanswered: he asked something and nobody has written since.
+    owed:       somebody asked him something after his last message.
+    promises:   he said he would do something; whether he did needs a look.
+    bounced:    his message never arrived.
+    """
+    out: dict[str, list[tuple[datetime, str]]] = {"bounced": [], "unanswered": [], "owed": [], "promises": []}
+    since = now - timedelta(days=days)
+    for thread in threads:
+        messages = sorted((m for m in thread.get("messages", []) if "DRAFT" not in (m.get("labelIds") or [])), key=_sent_at)
+        mine = [m for m in messages if "SENT" in (m.get("labelIds") or [])]
+        if not mine:
+            continue
+        last, headers = messages[-1], _headers(messages[-1])
+        others = [name for m in mine for name, address in _people(_headers(m).get("to")) if address != GREG_ADDRESS and not ROBOT.search(address)]
+        if not others:
+            continue
+        subject = (headers.get("subject") or "(no subject)")[:90]
+        when, age = _sent_at(last), (now - _sent_at(last)).days
+        bounces = [m for m in messages if BOUNCE.search(_headers(m).get("from") or "")]
+        if bounces and _sent_at(bounces[-1]) >= _sent_at(mine[-1]):
+            to = ", ".join(address for _, address in _people(_headers(mine[-1]).get("to")))[:80]
+            sent_as = (_headers(mine[-1]).get("subject") or "(no subject)")[:90]
+            out["bounced"].append((when, f"{_day(when)} ({age} days) | {to} | {sent_as} | thread {thread['id']} | said: {_own_words(mine[-1])[:160]}"))
+        if last is mine[-1]:
+            asks = _sentences(_own_words(last), re.compile(r"\?"))
+            if asks and age >= 2:
+                to = ", ".join(name for name, _ in _people(headers.get("to")))[:80]
+                out["unanswered"].append((when, f"{_day(when)} ({age} days) | {to} | {subject} | thread {thread['id']} | asked: {' / '.join(asks)}"))
+        elif not ROBOT.search(headers.get("from") or ""):
+            asks = _sentences(_own_words(last), re.compile(r"\?"))
+            if asks:
+                sender = next((name for name, _ in _people(headers.get("from"))), "?")
+                out["owed"].append((when, f"{_day(when)} ({age} days) | {sender} | {subject} | thread {thread['id']} | asks: {' / '.join(asks)}"))
+        for message in mine:
+            sent = _sent_at(message)
+            said = _sentences(_own_words(message), PROMISE) if sent >= since else []
+            if said:
+                later = sum(1 for other in mine if _sent_at(other) > sent)
+                out["promises"].append((sent, f"{_day(sent)} | to {others[0]} | {subject} | thread {thread['id']} | he wrote {later} more time(s) after | said: {' / '.join(said)}"))
+    return {key: [line for _, line in sorted(rows, key=lambda row: row[0], reverse=True)] for key, rows in out.items()}
+
+
+def _draft_readers(headers: dict[str, str]) -> str:
+    """Everyone a draft goes to. Without the cc line it looks as if somebody was left out."""
+    return (headers.get("to") or "NO RECIPIENT") + (f", cc {headers['cc']}" if headers.get("cc") else "")
+
+
+def cmd_outbox(args: argparse.Namespace) -> None:
+    days = max(1, min(args.days, 35))
+    now = datetime.now(DETROIT)
+    ids: list[str] = []
+    token = None
+    while len(ids) < 300:
+        page = gws("gmail", "users", "threads", "list", params={"userId": "me", "q": f"in:sent newer_than:{days}d", "maxResults": 100, **({"pageToken": token} if token else {})})
+        ids += [item["id"] for item in page.get("threads", [])]
+        token = page.get("nextPageToken")
+        if not token:
+            break
+    drafts = gws("gmail", "users", "drafts", "list", params={"userId": "me", "maxResults": 50}).get("drafts", [])
+
+    def fetch(call: tuple[str, str]) -> dict[str, Any] | None:
+        try:
+            return gws("gmail", "users", call[0], "get", params={"userId": "me", "id": call[1], "format": "full"})
+        except (RbError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    with ThreadPoolExecutor(8) as pool:
+        fetched = list(pool.map(fetch, [("threads", i) for i in ids] + [("drafts", d["id"]) for d in drafts]))
+    unread = sum(1 for item in fetched if item is None)
+    found = read_outbox([item for item in fetched[: len(ids)] if item], now, days)
+    own = _own_drafts()
+    lines = [f"OUTBOX, last {days} days: {len(ids)} threads read, {len(drafts)} drafts."]
+    if unread:
+        lines.append(f"Could not read {unread} of them; say so in the note.")
+    lines.append("\nUNSENT DRAFTS (saved | to and cc | subject | draft id | whose | first words)")
+    for item in sorted((d for d in fetched[len(ids):] if d), key=lambda d: _sent_at(d["message"])):
+        message = item["message"]
+        headers, saved = _headers(message), _sent_at(message)
+        whose = "yours, unchanged" if own.get(item["id"], {}).get("message_id") == message.get("id") else "not yours to change"
+        lines.append(f"{_day(saved)} ({(now - saved).days} days) | {_draft_readers(headers)} | {(headers.get('subject') or '(no subject)')[:90]} | {item['id']} | {whose} | {_own_words(message)[:200] or 'EMPTY'}")
+    for key, title in (("bounced", "NEVER ARRIVED (it bounced; see if he sent it again elsewhere)"),
+                       ("unanswered", "HE ASKED, NOBODY ANSWERED IN THE THREAD (they may have answered elsewhere: check)"),
+                       ("owed", "SOMEBODY ASKED HIM LAST"), ("promises", "HE SAID HE WOULD (check whether it happened)")):
+        lines += [f"\n{title}: {len(found[key])}", *found[key]]
+    emit("\n".join(lines), MAX_OUTBOX_CHARS)
 
 
 def cmd_calendar(args: argparse.Namespace) -> None:
@@ -414,10 +556,40 @@ def cmd_project_status(args: argparse.Namespace) -> None:
     emit({"project": updated.get("slug"), "lifecycle_state": updated.get("lifecycle_state"), "warnings": updated.get("warnings")})
 
 
+def _own_drafts() -> dict[str, dict[str, Any]]:
+    """The newest record of each draft rb saved, by draft id."""
+    try:
+        lines = Path(DRAFT_LOG).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    return {row["draft_id"]: row for row in (json.loads(line) for line in lines if line.strip())}
+
+
+def _record_draft(row: dict[str, Any]) -> None:
+    path = Path(DRAFT_LOG)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **row}, ensure_ascii=False) + "\n")
+
+
+def _replaceable_draft(draft_id: str) -> dict[str, Any]:
+    """The draft to rewrite, only when rb wrote it and nobody has touched it since.
+
+    Gmail gives a draft a new message id every time it is edited, so the id saved
+    when rb wrote it proves whether the words are still rb's.
+    """
+    current = gws("gmail", "users", "drafts", "get", params={"userId": "me", "id": draft_id, "format": "full"})
+    known = _own_drafts().get(draft_id)
+    if not known or known.get("message_id") != (current.get("message") or {}).get("id"):
+        raise RbError("that draft is Greg's or he has changed it; leave it alone and say in the note what you would change")
+    return current
+
+
 def cmd_mail_draft(args: argparse.Namespace) -> None:
     text = stdin_text()
     if not text:
         raise RbError("put the email body on stdin")
+    old = _replaceable_draft(args.replace) if args.replace else None
     message = EmailMessage()
     message["From"] = GREG_ADDRESS
     message["To"] = ", ".join(args.to)
@@ -434,6 +606,13 @@ def cmd_mail_draft(args: argparse.Namespace) -> None:
         if headers.get("message-id"):
             message["In-Reply-To"] = headers["message-id"]
             message["References"] = " ".join(part for part in (headers.get("references"), headers["message-id"]) if part)
+    if old:
+        old_headers = _headers(old["message"])
+        if not args.reply_to and old_headers.get("in-reply-to"):
+            raise RbError("the draft you are replacing is a reply; give --reply-to again so it stays in its thread")
+        if thread_id and old["message"].get("threadId") != thread_id:
+            raise RbError("the draft you are replacing belongs to another thread")
+        subject = subject or old_headers.get("subject") or ""
     if not subject:
         raise RbError("a new email needs --subject")
     message["Subject"] = subject
@@ -442,11 +621,17 @@ def cmd_mail_draft(args: argparse.Namespace) -> None:
     paragraphs = "".join(f"<div>{line or '<br>'}</div>" for line in (escape_html(line) for line in text.splitlines()))
     message.add_alternative(f"{paragraphs}<div><br></div>{SIGNATURE_HTML}", subtype="html")
     raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
-    log("mail-draft", {"to": args.to, "subject": subject, "reply_to": args.reply_to, "why": args.why})
+    log("mail-draft", {"to": args.to, "cc": args.cc, "subject": subject, "reply_to": args.reply_to, "replace": args.replace, "why": args.why})
     if DRY_RUN:
-        return emit({"dry_run": True, "would_draft": {"to": args.to, "subject": subject, "thread_id": thread_id, "body": text}})
-    draft = gws("gmail", "users", "drafts", "create", params={"userId": "me"}, body={"message": {"raw": raw, **({"threadId": thread_id} if thread_id else {})}})
+        return emit({"dry_run": True, "would_draft": {"to": args.to, "cc": args.cc, "subject": subject, "thread_id": thread_id, "replaces": args.replace, "body": text}})
+    body = {"message": {"raw": raw, **({"threadId": thread_id} if thread_id else {})}}
+    if old:
+        draft = gws("gmail", "users", "drafts", "update", params={"userId": "me", "id": args.replace}, body=body)
+    else:
+        draft = gws("gmail", "users", "drafts", "create", params={"userId": "me"}, body=body)
     created_thread = (draft.get("message") or {}).get("threadId")
+    _record_draft({"draft_id": draft.get("id"), "message_id": (draft.get("message") or {}).get("id"), "thread_id": created_thread, "to": args.to, "cc": args.cc,
+                   "subject": subject, "why": args.why, **({"replaced_text": _own_words(old["message"])[:4000]} if old else {})})
     if thread_id and created_thread != thread_id:
         raise RbError(f"draft {draft.get('id')} landed outside the thread ({created_thread}); delete it and tell Greg")
     emit({"draft_id": draft.get("id"), "thread_id": created_thread, "in_thread": bool(thread_id), "note": "saved in Gmail drafts; not sent"})
@@ -498,31 +683,43 @@ def _action_items(rows: list[dict[str, Any]], priority: str) -> list[dict[str, A
             item["task_id"] = int(task_id)
         if row.get("action_url"):
             item["action_url"] = _https_link(str(row["action_url"]))
+        options = row.get("options") or []
+        if options or row.get("question"):
+            if not row.get("question") or not 2 <= len(options) <= 4:
+                raise RbError(f"a choice for {label!r} needs a question and two to four options, the one you recommend first")
+            item["decision_card"] = {"question": str(row["question"]), "options": [f"{options[0]} (recommended)", *options[1:]], "input": "singleChoice"}
         items.append(item)
     return items
 
 
-DASHBOARD_SECTIONS = {"RED": "red", "WAITING": "waiting", "PREPARED": "prepared"}
-DASHBOARD_FIELDS = {"task": "task_id", "project": "project", "why": "detail", "evidence": "evidence", "link": "action_url"}
+DASHBOARD_SECTIONS = {"BOOK": "book", "RED": "red", "WAITING": "waiting", "PREPARED": "prepared"}
+DASHBOARD_FIELDS = {"task": "task_id", "project": "project", "why": "detail", "evidence": "evidence", "link": "action_url", "question": "question"}
+BOOK_BLOCKED = re.compile(r"overdue|write chapters?\b|chapters? \d+\s*(?:-|–|to|through)\s*\d+", re.I)
 
 
 def parse_dashboard(text: str) -> dict[str, Any]:
     """Read the plain-line dashboard format.
 
         CHANGED: what changed, two or three sentences
+        BOOK: The next writing step that fits one session
+          why: when Greg last wrote, and what is ready for him
+          link: https://... (the draft itself)
         RED: Imperative action for Greg
           task: 638
           project: mit-book
           why: one line on why today
           evidence: 113664, 113518
           link: https://...
+          question: What he has to choose      (only when it is a choice)
+          option: The one you recommend, and why
+          option: Another
         WAITING: Who owes what          (same fields)
         PREPARED: What it is            (link and why)
 
     Plain lines rather than JSON: the session's sandbox refuses a heredoc that
     contains braces.
     """
-    plan: dict[str, Any] = {"what_changed": "", "red": [], "waiting": [], "prepared": []}
+    plan: dict[str, Any] = {"what_changed": "", "book": [], "red": [], "waiting": [], "prepared": []}
     current: dict[str, Any] | None = None
     for raw in text.splitlines():
         line = raw.strip()
@@ -537,6 +734,8 @@ def parse_dashboard(text: str) -> dict[str, Any]:
         elif key.upper() in DASHBOARD_SECTIONS:
             current = {"label": value}
             plan[DASHBOARD_SECTIONS[key.upper()]].append(current)
+        elif current is not None and key.lower() == "option":
+            current.setdefault("options", []).append(value)
         elif current is not None and key.lower() in DASHBOARD_FIELDS:
             current[DASHBOARD_FIELDS[key.lower()]] = value
         elif current is None and plan["what_changed"] and not plan["red"]:
@@ -553,6 +752,15 @@ def parse_dashboard(text: str) -> dict[str, Any]:
 def cmd_dashboard(args: argparse.Namespace) -> None:
     plan = parse_dashboard(stdin_text())
     red = plan.get("red") or []
+    # Greg's rule (memory 113245): every Today carries exactly one book item, the
+    # next step that fits one session, with the draft linked.
+    book = plan.get("book") or []
+    if len(book) != 1 or not book[0].get("action_url") or not book[0].get("detail"):
+        raise RbError("Today needs exactly one BOOK item, with a link to the draft and a why that says when Greg last wrote and what is ready")
+    if BOOK_BLOCKED.search(f"{book[0]['label']} {book[0]['detail']}"):
+        raise RbError("phrase the BOOK item as one step for one session; never whole chapters and never how late it is")
+    if book[0].get("task_id"):
+        raise RbError("the BOOK item takes no task id: marking one step done must not close the book")
     if len(red) > MAX_RED_ITEMS:
         raise RbError(f"at most {MAX_RED_ITEMS} Red items; put the rest under waiting")
     for row in red:
@@ -560,6 +768,7 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
             raise RbError(f"Red item {row.get('label')!r} needs evidence capture ids or a task_id")
     now = datetime.now(timezone.utc).replace(microsecond=0)
     blocks: list[dict[str, Any]] = [{"type": "text", "placement": "summary", "title": "Today", "body": str(plan.get("what_changed") or "")[:1500]}]
+    blocks.append({"type": "actions", "placement": "detail", "title": "Red: writing", "items": _action_items([{**book[0], "project": "mit-book"}], "red")})
     blocks.append({"type": "actions", "placement": "detail", "title": "Red", "items": _action_items(red, "red")})
     if plan.get("waiting"):
         blocks.append({"type": "actions", "placement": "detail", "title": "Waiting and backlog", "items": _action_items(plan["waiting"], "orange")})
@@ -569,7 +778,7 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
     snapshot = {"agent_id": "watson", "dashboard_version": f"watson:{now.isoformat().replace('+00:00', 'Z')}", "generated_at": now.isoformat().replace("+00:00", "Z"),
                 "expires_at": (now + timedelta(hours=36)).isoformat().replace("+00:00", "Z"), "status": "needs_you" if red else "healthy",
                 "needs_you_count": len(red), "source_ref": DASHBOARD_SOURCE_REF, "blocks": blocks}
-    log("dashboard", {"red": [row.get("label") for row in red], "waiting": len(plan.get("waiting") or []), "prepared": len(plan.get("prepared") or [])})
+    log("dashboard", {"book": book[0]["label"], "red": [row.get("label") for row in red], "waiting": len(plan.get("waiting") or []), "prepared": len(plan.get("prepared") or [])})
     if DRY_RUN:
         return emit({"dry_run": True, "would_publish": snapshot})
     memory("/v1/agents/status", method="POST", body=snapshot)
@@ -595,6 +804,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("mail-search", help="Gmail search (Gmail query syntax)"); p.add_argument("query"); p.add_argument("--max", type=int, default=10); p.set_defaults(run=cmd_mail_search)
     p = sub.add_parser("mail-thread", help="every message in one Gmail thread"); p.add_argument("id"); p.add_argument("--chars", type=int, default=2500); p.set_defaults(run=cmd_mail_thread)
     p = sub.add_parser("mail-drafts", help="drafts waiting in Gmail"); p.add_argument("--max", type=int, default=15); p.set_defaults(run=cmd_mail_drafts)
+    p = sub.add_parser("outbox", help="unsent drafts, mail that bounced, questions nobody answered, questions waiting on Greg, promises he made"); p.add_argument("--days", type=int, default=21); p.set_defaults(run=cmd_outbox)
     p = sub.add_parser("calendar", help="events in the next N days"); p.add_argument("--days", type=int, default=14); p.set_defaults(run=cmd_calendar)
 
     p = sub.add_parser("task-new", help="create a task (text on stdin)"); p.add_argument("--project", required=True); p.add_argument("--due"); p.add_argument("--owner", choices=["greg", "watson"], default="greg"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_task_new)
@@ -602,9 +812,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("answer", help="mark a Today item done, snoozed or reopened, with evidence"); p.add_argument("item"); p.add_argument("--disposition", required=True, choices=sorted(ANSWERS)); p.add_argument("--title", required=True); p.add_argument("--project", required=True); p.add_argument("--until"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_answer)
     p = sub.add_parser("note", help="save a note to Watson memory (text on stdin)"); p.add_argument("--project"); p.set_defaults(run=cmd_note)
     p = sub.add_parser("project-status", help="replace a project's status text (text on stdin)"); p.add_argument("slug"); p.add_argument("--waiting-on"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_project_status)
-    p = sub.add_parser("mail-draft", help="save a draft in Greg's Gmail (body on stdin); never sends"); p.add_argument("--to", nargs="+", required=True); p.add_argument("--cc", nargs="*"); p.add_argument("--subject"); p.add_argument("--reply-to"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_mail_draft)
+    p = sub.add_parser("mail-draft", help="save a draft in Greg's Gmail (body on stdin); never sends"); p.add_argument("--to", nargs="+", required=True); p.add_argument("--cc", nargs="*"); p.add_argument("--subject"); p.add_argument("--reply-to"); p.add_argument("--replace", metavar="DRAFT_ID", help="rewrite a draft you saved earlier, if Greg has not touched it"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_mail_draft)
     p = sub.add_parser("share", help="publish a document to Greg's share site (Markdown on stdin)"); p.add_argument("--title", required=True); p.add_argument("--page-id"); p.set_defaults(run=cmd_share)
-    sub.add_parser("dashboard", help="publish Today (plain lines on stdin: CHANGED / RED / WAITING / PREPARED) and read it back").set_defaults(run=cmd_dashboard)
+    sub.add_parser("dashboard", help="publish Today (plain lines on stdin: CHANGED / BOOK / RED / WAITING / PREPARED) and read it back").set_defaults(run=cmd_dashboard)
     return parser
 
 

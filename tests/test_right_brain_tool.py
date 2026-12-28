@@ -9,7 +9,11 @@ import email
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
+import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -62,10 +66,18 @@ def main() -> int:
         if args[:3] == ("gmail", "users", "messages"):
             return {"threadId": "thread-1", "payload": {"headers": [{"name": "Subject", "value": "Editor change"}, {"name": "Message-ID", "value": "<abc@mit.edu>"}]}}
         if args[:4] == ("gmail", "users", "drafts", "create"):
-            return {"id": "r-1", "message": {"threadId": fake_gws.thread}}
+            return {"id": "r-1", "message": {"id": "m-1", "threadId": fake_gws.thread}}
+        if args[:4] == ("gmail", "users", "drafts", "update"):
+            return {"id": params["id"], "message": {"id": "m-2", "threadId": fake_gws.thread}}
+        if args[:4] == ("gmail", "users", "drafts", "get"):
+            return {"id": params["id"], "message": {"id": fake_gws.draft_message, "threadId": "thread-1", "payload": {"headers": [
+                {"name": "Subject", "value": "Re: Editor change"}, {"name": "In-Reply-To", "value": "<abc@mit.edu>"}], "mimeType": "text/plain",
+                "body": {"data": base64.urlsafe_b64encode(b"Kate -\n\nWho is my editor now?\n\nGreg").decode()}}}}
         return {}
 
     fake_gws.thread = "thread-1"
+    fake_gws.draft_message = "m-1"
+    rb.DRAFT_LOG = str(Path(tempfile.mkdtemp()) / "drafts.jsonl")
     rb.memory, rb.watson, rb.gws = fake_memory, fake_watson, fake_gws
 
     # A routine never writes a standing rule.
@@ -83,24 +95,41 @@ def main() -> int:
 
     # Today takes at most three Red items, each with proof. Input is plain lines, never JSON.
     red_lines = "RED: Email MIT Press for the editor\n  task: 638\n  project: mit-book\n  why: due Tue Nov 24\n  evidence: 113518\n"
-    code, _, err = run(rb, ["dashboard"], red_lines * 4)
+    book = "BOOK: Accept the Chapter 1 numbers\n  why: last wrote Tue Oct 20; the numbers are in the draft\n  link: https://claude.ai/artifact/x\n"
+    code, _, err = run(rb, ["dashboard"], book + red_lines * 4)
     assert code == 1 and "at most 3" in err and not calls
-    code, _, err = run(rb, ["dashboard"], "RED: Do a thing\n  project: x\n")
+    code, _, err = run(rb, ["dashboard"], book + "RED: Do a thing\n  project: x\n")
     assert code == 1 and "needs evidence" in err and not calls
     code, _, err = run(rb, ["dashboard"], "RED: Do a thing\n  bogus: x\n")
     assert code == 1 and "not understood" in err and not calls
-    code, out, _ = run(rb, ["dashboard"], "CHANGED: One change.\n" + red_lines
+    # Exactly one book item every time: one step, linked, never whole chapters or how late it is.
+    for text, complaint in ((red_lines, "exactly one BOOK"), (book * 2, "exactly one BOOK"), (book.replace("  link: https://claude.ai/artifact/x\n", ""), "exactly one BOOK"),
+                            (book.replace("Accept the Chapter 1 numbers", "Write Chapters 1-5"), "one step for one session"),
+                            (book.replace("last wrote Tue Oct 20", "6 months overdue"), "one step for one session"), (book + "  task: 639\n", "no task id")):
+        code, _, err = run(rb, ["dashboard"], text)
+        assert code == 1 and complaint in err and not calls, (text, err)
+    # A choice needs a question and real options, the recommended one first.
+    choice = "RED: Choose the pass bar\n  task: 880\n  project: grants\n  why: due Tue Jan 5\n  question: What counts as a pass?\n  option: 21 of 30\n"
+    code, _, err = run(rb, ["dashboard"], book + choice)
+    assert code == 1 and "two to four options" in err and not calls
+    code, out, err = run(rb, ["dashboard"], book + choice + "  option: 24 of 30\n")
+    assert code == 0, err
+    assert calls[0][3]["blocks"][2]["items"][0]["decision_card"] == {"question": "What counts as a pass?", "options": ["21 of 30 (recommended)", "24 of 30"], "input": "singleChoice"}
+    calls.clear()
+    code, out, _ = run(rb, ["dashboard"], "CHANGED: One change.\n" + book + red_lines
                        + "WAITING: Jacob owes a reply\n  project: outreach\n  why: draft saved Fri Nov 20\n"
                        + "PREPARED: Agenda\n  link: https://share.backyardbrains.com/greg/a-AAAAAAAAAAAA/\n  why: Dec 3\n")
     assert code == 0, out
     snapshot = calls[0][3]
     assert calls[0][:3] == ("memory", "POST", "/v1/agents/status")
     assert snapshot["agent_id"] == "watson" and snapshot["source_ref"] == "server-claude:right-brain" and snapshot["needs_you_count"] == 1
-    assert [block["title"] for block in snapshot["blocks"]] == ["Today", "Red", "Waiting and backlog", "Prepared work"]
+    assert [block["title"] for block in snapshot["blocks"]] == ["Today", "Red: writing", "Red", "Waiting and backlog", "Prepared work"]
     assert snapshot["blocks"][0]["body"] == "One change."
-    assert snapshot["blocks"][1]["items"][0] == {"label": "Email MIT Press for the editor", "detail": "due Tue Nov 24", "priority": "red", "kind": "act", "project": "mit-book", "evidence": "113518", "task_id": 638}
-    assert snapshot["blocks"][2]["items"][0]["priority"] == "orange" and snapshot["blocks"][2]["items"][0]["detail"] == "draft saved Fri Nov 20"
-    assert snapshot["blocks"][3]["items"] == [{"title": "Agenda", "url": "https://share.backyardbrains.com/greg/a-AAAAAAAAAAAA/", "description": "Dec 3"}]
+    assert snapshot["blocks"][1]["items"] == [{"label": "Accept the Chapter 1 numbers", "detail": "last wrote Tue Oct 20; the numbers are in the draft", "priority": "red", "kind": "act",
+                                               "project": "mit-book", "evidence": "", "action_url": "https://claude.ai/artifact/x"}]
+    assert snapshot["blocks"][2]["items"][0] == {"label": "Email MIT Press for the editor", "detail": "due Tue Nov 24", "priority": "red", "kind": "act", "project": "mit-book", "evidence": "113518", "task_id": 638}
+    assert snapshot["blocks"][3]["items"][0]["priority"] == "orange" and snapshot["blocks"][3]["items"][0]["detail"] == "draft saved Fri Nov 20"
+    assert snapshot["blocks"][4]["items"] == [{"title": "Agenda", "url": "https://share.backyardbrains.com/greg/a-AAAAAAAAAAAA/", "description": "Dec 3"}]
     assert "{" not in red_lines, "the sandbox refuses braces in a heredoc"
     assert json.loads(out)["red_now"] == ["Email MIT Press"], "the readback shows what Today displays, not what was sent"
     calls.clear()
@@ -109,16 +138,18 @@ def main() -> int:
     code, out, _ = run(rb, ["task-update", "638", "--status", "done", "--why", "Greg sent it, Gmail thread 1a1f"])
     assert code == 0 and calls == [("memory", "PATCH", "/v1/tasks/638", {"status": "done"})]
     calls.clear()
+    rb._record_draft({"draft_id": "r-1", "message_id": "m-1"})
     rb.DRY_RUN = True
     for argv, stdin in ((["task-update", "638", "--due", "2026-11-24", "--why", "moved"], ""),
                         (["task-new", "--project", "none", "--owner", "watson", "--why", "decision 113611"], "Ask Jacob"),
                         (["answer", "638", "--disposition", "done", "--title", "Email MIT Press", "--project", "mit-book", "--why", "sent"], ""),
                         (["mail-draft", "--to", "a@b.org", "--subject", "Hi", "--why", "task 652"], "Body"),
-                        (["note"], "A note"), (["dashboard"], red_lines)):
+                        (["mail-draft", "--to", "a@b.org", "--subject", "Hi", "--reply-to", "msg-9", "--why", "x", "--replace", "r-1"], "Body"),
+                        (["note"], "A note"), (["dashboard"], book + red_lines)):
         code, out, _ = run(rb, argv, stdin)
         assert code == 0 and json.loads(out)["dry_run"] is True, (argv, out)
     assert not [c for c in calls if c[0] != "gws" and c[1] != "GET"], calls
-    assert not [c for c in calls if c[0] == "gws" and "create" in c[1]], calls
+    assert not [c for c in calls if c[0] == "gws" and ("create" in c[1] or "update" in c[1])], calls
     rb.DRY_RUN = False
     calls.clear()
 
@@ -141,6 +172,72 @@ def main() -> int:
     plain = message.get_payload()[0].get_payload(decode=True).decode()
     assert plain.startswith("Kate -") and "Gregory Gage, Ph.D." in plain
     assert not [c for c in calls if c[0] == "gws" and "send" in c[1]], "rb has no way to send mail"
+    # rb may rewrite its own draft, only while nobody has touched it, and only in its thread.
+    calls.clear()
+    rewrite = ["mail-draft", "--to", "editor@mit.edu", "--cc", "second@mit.edu", "--reply-to", "msg-9", "--why", "add a reader", "--replace", "r-1"]
+    code, out, err = run(rb, rewrite, "Kate -\n\nNew words.\n\nGreg")
+    assert code == 0 and json.loads(out)["draft_id"] == "r-1", err
+    update = [c for c in calls if c[0] == "gws" and c[1][:4] == ("gmail", "users", "drafts", "update")]
+    assert len(update) == 1 and update[0][2]["id"] == "r-1" and update[0][3]["message"]["threadId"] == "thread-1"
+    assert not [c for c in calls if c[0] == "gws" and "create" in c[1]]
+    assert rb._own_drafts()["r-1"]["message_id"] == "m-2" and rb._own_drafts()["r-1"]["replaced_text"].startswith("Kate - Who is my editor now?")
+    fake_gws.draft_message = "m-edited-by-hand"
+    code, _, err = run(rb, rewrite, "Body")
+    assert code == 1 and "leave it alone" in err
+    fake_gws.draft_message = "m-2"
+    code, _, err = run(rb, [*rewrite[:-1], "r-unknown"], "Body")
+    assert code == 1 and "leave it alone" in err
+    code, _, err = run(rb, ["mail-draft", "--to", "editor@mit.edu", "--why", "x", "--replace", "r-1"], "Body")
+    assert code == 1 and "--reply-to" in err
+
+    # The outbox sorts conversations by who has to move next, from what each person typed.
+    now = datetime(2026, 12, 27, 20, 0, tzinfo=rb.DETROIT)
+
+    def mail(days_ago, text, sender=rb.GREG_ADDRESS, to="Kate <kate@css.org>", labels=("SENT",)):
+        return {"internalDate": str(int((now - timedelta(days=days_ago)).timestamp() * 1000)), "labelIds": list(labels), "payload": {"mimeType": "text/plain", "headers": [
+            {"name": "From", "value": sender}, {"name": "To", "value": to}, {"name": "Subject", "value": "Plans"}], "body": {"data": base64.urlsafe_b64encode(text.encode()).decode()}}}
+
+    quoted = "\n\nOn Thu, Dec 24, 2026 at 5:01 PM Kate <kate@css.org> wrote:\n> Is this quoted question ignored?\n"
+    found = rb.read_outbox([
+        {"id": "t1", "messages": [mail(4, "Kate -\n\nWhen do you need it final? I'll let you know in January.\n\nGreg" + quoted)]},
+        {"id": "t2", "messages": [mail(1, "Too fresh to chase?")]},
+        {"id": "t3", "messages": [mail(4, "All well here." + quoted)]},
+        {"id": "t4", "messages": [mail(6, "Here it is."), mail(3, "Which one should I return?\nSent from my iPhone", sender="Tim <tim@x.com>", to=rb.GREG_ADDRESS, labels=("INBOX",))]},
+        {"id": "t5", "messages": [mail(5, "Stop?", to="unsubscribe@list.com")]},
+        {"id": "t6", "messages": [mail(5, "Note to self?", to=rb.GREG_ADDRESS)]},
+        {"id": "t7", "messages": [mail(5, "Can you confirm?"), mail(2, "Draft?", labels=("DRAFT",))]},
+        {"id": "t8", "messages": [mail(6, "Thanks."), mail(3, "Noted.\n\nFrom: Someone <a@b.org>\nSent: Tuesday\nSubject: Old?", sender="Pam <pam@x.com>", labels=("INBOX",))]},
+    ], now, 21)
+    bounce = mail(5, "Address not found", sender="Mail Delivery Subsystem <mailer-daemon@googlemail.com>", labels=("INBOX",))
+    lost = rb.read_outbox([{"id": "t10", "messages": [mail(5.01, "Can you file a claim?", to="wrong@fedex.com"), bounce]},
+                           {"id": "t11", "messages": [mail(5.01, "Hello?"), bounce, mail(4, "Trying again.")]}], now, 21)
+    assert len(lost["bounced"]) == 1 and "wrong@fedex.com" in lost["bounced"][0] and not lost["owed"], lost
+    assert "| Plans | thread t10" in lost["bounced"][0], lost
+    # A draft that copies somebody must show it, or the job writes that person a second email.
+    assert rb._draft_readers({"to": "z@x.org", "cc": "m@x.org"}) == "z@x.org, cc m@x.org"
+    assert rb._draft_readers({}) == "NO RECIPIENT"
+    # Mail from a phone often has only an HTML part; it must not read as blank.
+    phone = mail(3, "", sender="Tim <tim@x.com>", labels=("INBOX",))
+    phone["payload"].update(mimeType="text/html", body={"data": base64.urlsafe_b64encode(
+        b"<style>p{color:red}</style><div>Greg,<br><br>Which one would you like me to return?</div><div>Sent from my iPhone</div><blockquote type=cite><div>Are you able to get the kit?</div></blockquote>").decode()})
+    owed = rb.read_outbox([{"id": "t9", "messages": [mail(6, "Hello."), phone]}], now, 21)["owed"]
+    assert len(owed) == 1 and "Which one would you like me to return?" in owed[0] and "the kit" not in owed[0] and "color" not in owed[0], owed
+    assert [line.split("thread ")[1].split(" ")[0] for line in found["unanswered"]] == ["t1", "t7"], found
+    assert "Wed Dec 23 (4 days) | Kate" in found["unanswered"][0] and "quoted" not in str(found)
+    assert len(found["owed"]) == 1 and "Tim" in found["owed"][0] and "Which one should I return?" in found["owed"][0], found["owed"]
+    assert len(found["promises"]) == 1 and "I'll let you know in January." in found["promises"][0], found["promises"]
+
+    # A rehearsal asked for on the command line beats the settings file.
+    script = (Path(__file__).resolve().parent.parent / "right_brain" / "run.sh").read_text()
+    head = script[script.index("ASKED="):script.index("MODEL=")]
+    with tempfile.NamedTemporaryFile("w", suffix=".env") as settings:
+        settings.write("RIGHT_BRAIN_DRY_RUN=\nRIGHT_BRAIN_MODEL=from-file\n")
+        settings.flush()
+        for asked, expected in (({"RIGHT_BRAIN_DRY_RUN": "1"}, "1|from-file"), ({}, "|from-file")):
+            shown = subprocess.run(["bash", "-c", "set -uo pipefail\n" + head + 'echo "$RIGHT_BRAIN_DRY_RUN|$RIGHT_BRAIN_MODEL"'], capture_output=True, text=True,
+                                   env={"PATH": os.environ["PATH"], "RIGHT_BRAIN_ENV_FILE": settings.name, **asked})
+            assert shown.stdout.strip() == expected, shown
+
     fake_gws.thread = "some-other-thread"
     code, _, err = run(rb, ["mail-draft", "--to", "editor@mit.edu", "--reply-to", "msg-9", "--why", "task 638"], "Body")
     assert code == 1 and "outside the thread" in err
@@ -149,7 +246,7 @@ def main() -> int:
 
     # There is no verb that sends, deletes, or touches a project's lifecycle.
     verbs = set(rb.build_parser()._subparsers._group_actions[0].choices)
-    assert verbs == {"today", "tasks", "task", "projects", "project", "brief", "search", "capture", "mail-search", "mail-thread", "mail-drafts", "calendar",
+    assert verbs == {"today", "tasks", "task", "projects", "project", "brief", "search", "capture", "mail-search", "mail-thread", "mail-drafts", "outbox", "calendar",
                      "task-new", "task-update", "answer", "note", "project-status", "mail-draft", "share", "dashboard"}, verbs
     calls.clear()
     code, _, _ = run(rb, ["project-status", "mit-book", "--why", "true-up"], "2026-11-21: Closed? No, still writing.")

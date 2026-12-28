@@ -12,7 +12,12 @@ set -uo pipefail
 
 HERE=$(dirname "$(readlink -f "$0")")
 STATE=${RIGHT_BRAIN_STATE:-/var/lib/byb/right-brain}
-[ -f /etc/byb/right-brain.env ] && . /etc/byb/right-brain.env
+# A value given on the command line wins over the file, so a rehearsal
+# (RIGHT_BRAIN_DRY_RUN=1 run.sh) can never turn into a real run.
+ASKED=$(export -p | grep -E '^declare -x RIGHT_BRAIN_[A-Z_]+=')
+ENV_FILE=${RIGHT_BRAIN_ENV_FILE:-/etc/byb/right-brain.env}
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+eval "$ASKED"
 
 MODEL=${RIGHT_BRAIN_MODEL:-claude-opus-5-5}
 EFFORT=${RIGHT_BRAIN_EFFORT:-high}
