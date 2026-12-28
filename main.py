@@ -674,7 +674,8 @@ def get_memory_context(privateKey: str | None = None,q: str = '',project_slug: s
 def get_memory_brief(privateKey: str | None = None,q: str = '',project_slug: str | None = None) -> dict:
     """Call this first in a chat, with Greg's request as q. Returns his standing rules and vocabulary
     whole, plus excerpts of the rules and records that match the request, in a few kilobytes. It is not
-    the complete rule list; get_memory_context is. Fetching does not prove compliance."""
+    the complete rule list; get_memory_context is. Fetching does not prove compliance. When he asks what is
+    next, next_up holds the note prepared for that question."""
     _verify_private_key(privateKey)
     if not USE_MEMORY_API:raise ValueError('Memory API is disabled')
     from memory_client import get_memory_brief as get_brief
