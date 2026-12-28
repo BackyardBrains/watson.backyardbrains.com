@@ -1,7 +1,9 @@
 # Watson's right brain
 
-A scheduled, headless Claude session on the app server that keeps Cortex Today,
-Greg's task list and the next 14 days of preparation true. It replaces the
+A scheduled, headless Claude session on the app server that works one step ahead
+of Greg: the next writing step for his book, his outbox, the next 14 days and
+the choices he has to make are prepared before he asks. It also keeps Cortex
+Today and his task list true. It replaces the
 OpenClaw-era routines that last ran on Sep 9, 2026.
 
 | File | What it is |
@@ -23,13 +25,16 @@ systemctl enable --now byb-right-brain.timer
 
 `run.sh` puts `right_brain/bin` on the session's PATH, so `rb` needs no install.
 Run once by hand with `right_brain/run.sh`. Rehearse without writing anything
-with `RIGHT_BRAIN_DRY_RUN=1 right_brain/run.sh`.
+with `RIGHT_BRAIN_DRY_RUN=1 right_brain/run.sh`. A `RIGHT_BRAIN_*` value on the
+command line wins over `/etc/byb/right-brain.env`.
 
 ## Where to look
 
 - `/var/lib/byb/right-brain/logs/runs.log`: one line per run with cost, turns and what it wrote.
 - `/var/lib/byb/right-brain/logs/<run>.json`: the session's final report.
 - `/var/lib/byb/right-brain/runs/<run>.jsonl`: every `rb` write, with its reason.
+- `/var/lib/byb/right-brain/drafts.jsonl`: every Gmail draft `rb` saved. `rb mail-draft --replace`
+  rewrites a draft only if it is listed here and nobody has edited it since.
 
 ## Why it has one tool
 
