@@ -6,10 +6,12 @@ The right brain is a headless Claude session that reads Greg's mail, calendar
 and Watson, and keeps Today and his task list true. It reads untrusted text
 (email), so it gets no shell: its one permitted command is this program, and
 this program can only do what is listed below. It cannot send email, run other
-commands, read files, or change a project's lifecycle.
+commands, or change a project's lifecycle. The only files it shows are the words
+Greg typed in his Claude and Codex chats on this server (`chats`), with
+passwords and keys masked.
 
 Reads:   today, tasks, task, projects, project, brief, search, capture,
-         mail-search, mail-thread, mail-drafts, outbox, calendar
+         mail-search, mail-thread, mail-drafts, outbox, calendar, chats
 Writes:  task-new, task-update, answer, note, project-status, mail-draft,
          share, dashboard
 
@@ -53,6 +55,9 @@ DASHBOARD_SOURCE_REF = "server-claude:right-brain"
 GREG_ADDRESS = "gagegreg@backyardbrains.com"
 MAX_OUTPUT_CHARS = 14000
 MAX_OUTBOX_CHARS = 26000
+MAX_CHATS_CHARS = 26000
+CLAUDE_CHATS = Path(os.environ.get("RB_CLAUDE_CHATS", "/root/.claude/projects"))
+CODEX_CHATS = Path(os.environ.get("RB_CODEX_CHATS", "/root/.codex/sessions"))
 DETROIT = ZoneInfo("America/Detroit")
 MAX_RED_ITEMS = 3
 TASK_STATUSES = {"open", "in_progress", "blocked", "done", "dropped"}
@@ -460,6 +465,86 @@ def cmd_calendar(args: argparse.Namespace) -> None:
            "notes": (event.get("description") or "")[:200]} for event in events.get("items", [])])
 
 
+# He sometimes pastes a key or a password into a chat. Mask anything that could be one.
+SECRET_WORD = re.compile(r"(?i)\b(pass(?:word|code|phrase)?|pwd?|pin|secret|token|api[ _-]?key|code)\b(\s*(?:is|=|:)\s*|\s+(?=\S*\d))\S+")
+SECRET_RUN = re.compile(r"(?=[\w+/=.~-]*\d)(?=[\w+/=.~-]*[A-Za-z])[\w+/=.~-]{20,}")
+SECRET_KEY = re.compile(r"\b(?:sk|pk|rk|gh[opsu]|xox[a-z]|shp[a-z]{2}|ops|AKIA|AIza|eyJ)[-_A-Za-z0-9]{6,}")
+
+
+def mask_secrets(text: str) -> str:
+    text = SECRET_WORD.sub(lambda m: f"{m.group(1)} [masked]", text)
+    return SECRET_RUN.sub("[masked]", SECRET_KEY.sub("[masked]", text))
+
+
+def _typed(text: str) -> str:
+    """What Greg typed in one chat message, or "" when a program wrote it."""
+    text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
+    if text.startswith("# Files mentioned by the user:"):
+        text = text.partition("My request for Codex:")[2].strip()
+    if len(text) < 3 or text.startswith(("<", "# AGENTS.md", "[Request interrupted", "This session is being continued", "Caveat:", "Stop hook feedback")):
+        return ""
+    return text
+
+
+def _chat_messages(path: Path) -> list[tuple[str, str]]:
+    """(time, words) for everything Greg typed in one Claude or Codex chat log."""
+    found: list[tuple[str, str]] = []
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if '"user"' not in line and '"session_meta"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            payload = row.get("payload") or {}
+            if row.get("type") == "session_meta":
+                # Helpers and scripted runs have prompts written by an assistant.
+                if not isinstance(payload.get("source"), str) or payload["source"] == "exec":
+                    return []
+                continue
+            if row.get("type") == "user" and not row.get("isMeta") and not row.get("isSidechain"):
+                content = (row.get("message") or {}).get("content", "")
+            elif payload.get("type") == "message" and payload.get("role") == "user":
+                content = payload.get("content", "")
+            else:
+                continue
+            if isinstance(content, list):
+                content = "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") in ("text", "input_text"))
+            words = _typed(str(content))
+            if words and all(words != earlier for _, earlier in found):
+                found.append((str(row.get("timestamp", "")), words))
+    return found
+
+
+def cmd_chats(args: argparse.Namespace) -> None:
+    days = max(1, min(args.days, 14))
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    logs = [("Claude", path) for path in CLAUDE_CHATS.glob("*/*.jsonl") if path.parent.name in ("-workspace-app", "-root")]
+    logs += [("Codex", path) for path in CODEX_CHATS.glob("**/*.jsonl")]
+    chats, unread = [], 0
+    for app, path in logs:
+        try:
+            if path.stat().st_mtime < since.timestamp():
+                continue
+            messages = _chat_messages(path)
+        except OSError:
+            unread += 1
+            continue
+        recent = [m for m in messages if m[0][:19] >= since.strftime("%Y-%m-%dT%H:%M:%S")]
+        if recent:
+            chats.append((recent[-1][0], app, path.stem[-12:] if app == "Codex" else path.stem[:8], messages[0][1], [m for m in recent if m is not messages[0]]))
+    chats.sort(reverse=True)
+    lines = [f"CHATS, last {days} days: {len(chats)} chats, {sum(len(c[4]) for c in chats)} messages after the first. Newest first. Greg's words only, each cut short."]
+    if unread:
+        lines.append(f"Could not read {unread} chat logs; say so in the note.")
+    short = lambda text, limit: re.sub(r"\s+", " ", mask_secrets(text))[:limit]
+    for _, app, name, opener, later in chats:
+        lines.append(f"\n{app} {name} opened with: {short(opener, 200)}")
+        lines += [f"- {_day(datetime.fromisoformat(at.replace('Z', '+00:00')).astimezone(DETROIT))}: {short(words, 260)}" for at, words in later]
+    emit("\n".join(lines), MAX_CHATS_CHARS)
+
+
 # ------------------------------------------------------------------- writes
 
 def _project_id(slug: str | None) -> int | None:
@@ -806,6 +891,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("mail-drafts", help="drafts waiting in Gmail"); p.add_argument("--max", type=int, default=15); p.set_defaults(run=cmd_mail_drafts)
     p = sub.add_parser("outbox", help="unsent drafts, mail that bounced, questions nobody answered, questions waiting on Greg, promises he made"); p.add_argument("--days", type=int, default=21); p.set_defaults(run=cmd_outbox)
     p = sub.add_parser("calendar", help="events in the next N days"); p.add_argument("--days", type=int, default=14); p.set_defaults(run=cmd_calendar)
+    p = sub.add_parser("chats", help="what Greg typed in his Claude and Codex chats on this server, secrets masked"); p.add_argument("--days", type=int, default=7); p.set_defaults(run=cmd_chats)
 
     p = sub.add_parser("task-new", help="create a task (text on stdin)"); p.add_argument("--project", required=True); p.add_argument("--due"); p.add_argument("--owner", choices=["greg", "watson"], default="greg"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_task_new)
     p = sub.add_parser("task-update", help="change a task"); p.add_argument("id"); p.add_argument("--status", choices=sorted(TASK_STATUSES)); p.add_argument("--due"); p.add_argument("--project"); p.add_argument("--snooze"); p.add_argument("--defer", action="store_true"); p.add_argument("--text", action="store_true"); p.add_argument("--why", required=True); p.set_defaults(run=cmd_task_update)

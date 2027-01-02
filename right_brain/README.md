@@ -9,7 +9,7 @@ OpenClaw-era routines that last ran on Sep 9, 2026.
 | File | What it is |
 |---|---|
 | `routine.md` | The instructions the session follows on every run. |
-| `rb.py` | The only command the session can run. Reads Watson, Gmail and Calendar; writes tasks, answers, notes, Gmail drafts, share pages and Today. It cannot send email, read files, run other commands or change a project's lifecycle. |
+| `rb.py` | The only command the session can run. Reads Watson, Gmail, Calendar and what Greg typed in his Claude and Codex chats here; writes tasks, answers, notes, Gmail drafts, share pages and Today. It cannot send email, read other files, run other commands or change a project's lifecycle. |
 | `run.sh` | Starts one run with `claude -p`, restricted to `rb`, and logs the result. |
 | `right-brain.env.example` | Model, effort, spending cap and dry-run switch. Copy to `/etc/byb/right-brain.env`. |
 | `systemd/` | The service and timer (7:15am daily, 5:15pm weekdays, Detroit time). |
@@ -35,6 +35,13 @@ command line wins over `/etc/byb/right-brain.env`.
 - `/var/lib/byb/right-brain/runs/<run>.jsonl`: every `rb` write, with its reason.
 - `/var/lib/byb/right-brain/drafts.jsonl`: every Gmail draft `rb` saved. `rb mail-draft --replace`
   rewrites a draft only if it is listed here and nobody has edited it since.
+
+## The Sunday reread
+
+On Sunday mornings the run also reads the week's chats with `rb chats` and counts
+what Greg had to say twice (Step 10 of `routine.md`). It saves one note tagged
+`said-twice` and proposes at most one automatic check. `rb chats` shows only his
+own words, cut short, with passwords and keys masked.
 
 ## Why it has one tool
 
