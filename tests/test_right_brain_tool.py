@@ -37,7 +37,43 @@ def run(rb, argv, stdin=""):
     return code, out.getvalue(), err.getvalue()
 
 
+def check_chats(rb) -> None:
+    """`rb chats` shows what Greg typed, never a secret, a helper's prompt or an old chat."""
+    now = datetime.now().astimezone()
+    stamp = lambda days: (now - timedelta(days=days)).astimezone(rb.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    claude = lambda text, days=1, **extra: {"type": "user", "timestamp": stamp(days), "message": {"content": text}, **extra}
+    codex = lambda text, days=1: {"type": "response_item", "timestamp": stamp(days), "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+    fake_key = "sk-" + "a1B2" * 8
+    with tempfile.TemporaryDirectory() as folder:
+        rb.CLAUDE_CHATS, rb.CODEX_CHATS = Path(folder) / "claude", Path(folder) / "codex"
+        for name in ("claude/-workspace-app", "claude/-var-lib-byb-spike", "codex/2027/01"):
+            (Path(folder) / name).mkdir(parents=True)
+
+        def save(name, rows):
+            (Path(folder) / name).write_text("\n".join(json.dumps(row) for row in rows))
+
+        save("claude/-workspace-app/aaaaaaaa-1.jsonl", [
+            claude("Fix the label", 9), claude("It is 64 oz, I keep saying it", 1), claude([{"type": "text", "text": f"Here it is {fake_key} and password: hunter2"}], 1),
+            claude("a tool wrote this", 1, isMeta=True), claude("a helper wrote this", 1, isSidechain=True), claude("<task-notification>done</task-notification>", 1)])
+        save("claude/-workspace-app/bbbbbbbb-1.jsonl", [claude("old chat", 20), claude("old follow-up", 20)])
+        save("claude/-var-lib-byb-spike/cccccccc-1.jsonl", [claude("routine prompt", 1)])
+        save("codex/2027/01/rollout-dddddddddddd.jsonl", [{"type": "session_meta", "payload": {"source": "vscode"}}, codex("# AGENTS.md instructions"),
+             codex("You have cli for auth0."), codex("# Files mentioned by the user:\n## Photo 1.jpg\n## My request for Codex:\nThis makes no sense")])
+        save("codex/2027/01/rollout-eeeeeeeeeeee.jsonl", [{"type": "session_meta", "payload": {"source": {"subagent": {}}}}, codex("prompt from another assistant")])
+        code, out, err = run(rb, ["chats", "--days", "7"])
+    assert code == 0, err
+    for shown in ("2 chats, 3 messages", "opened with: Fix the label", "64 oz, I keep saying it", "You have cli for auth0.", "This makes no sense"):
+        assert shown in out, (shown, out)
+    for hidden in (fake_key, "hunter2", "a tool wrote", "a helper wrote", "task-notification", "old chat", "routine prompt", "AGENTS.md", "another assistant", "Photo 1"):
+        assert hidden not in out, (hidden, out)
+    for secret in ("ghp_" + "x" * 30, "ops_eyJzaWduSW5BZGRyZXNz", "AIza" + "Sy" * 15, "QmZ8a~1pLk.9xVt-3sWq7Yd0", "pin 4471", "code is 883102"):
+        masked = rb.mask_secrets(f"use {secret} now")
+        assert "[masked]" in masked and secret.split()[-1] not in masked, masked
+    assert rb.mask_secrets("Merge 311 on backyardbrains.com and 702") == "Merge 311 on backyardbrains.com and 702"
+
+
 def main() -> int:
+    check_chats(load_rb())
     rb = load_rb()
     calls: list[tuple] = []
 
@@ -246,7 +282,7 @@ def main() -> int:
 
     # There is no verb that sends, deletes, or touches a project's lifecycle.
     verbs = set(rb.build_parser()._subparsers._group_actions[0].choices)
-    assert verbs == {"today", "tasks", "task", "projects", "project", "brief", "search", "capture", "mail-search", "mail-thread", "mail-drafts", "outbox", "calendar",
+    assert verbs == {"today", "tasks", "task", "projects", "project", "brief", "search", "capture", "mail-search", "mail-thread", "mail-drafts", "outbox", "calendar", "chats",
                      "task-new", "task-update", "answer", "note", "project-status", "mail-draft", "share", "dashboard"}, verbs
     calls.clear()
     code, _, _ = run(rb, ["project-status", "mit-book", "--why", "true-up"], "2026-11-21: Closed? No, still writing.")

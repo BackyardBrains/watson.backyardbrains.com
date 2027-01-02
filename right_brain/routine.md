@@ -39,7 +39,7 @@ heredoc. If a command is refused, reword it that way and try once more.
 
 Run `rb --help` and `rb <verb> --help` when unsure. Reads: `today`, `tasks`,
 `task`, `projects`, `project`, `brief`, `search`, `capture`, `mail-search`,
-`mail-thread`, `mail-drafts`, `outbox`, `calendar`. Writes: `task-new`,
+`mail-thread`, `mail-drafts`, `outbox`, `calendar`, `chats`. Writes: `task-new`,
 `task-update`, `answer`, `note`, `project-status`, `mail-draft`, `share`,
 `dashboard`.
 
@@ -241,7 +241,50 @@ WAITING or PREPARED block for each item. No braces, no JSON.
 after publishing. If it differs from what you sent, read `hidden_now`, fix the
 cause and publish once more.
 
-## Step 10. Leave one note
+## Step 10. Sunday mornings only: what he had to say twice
+
+Skip this step on every other run. It looks for what the assistants keep getting
+wrong, so he stops having to repeat himself.
+
+    rb chats --days 7
+    rb search "said-twice weekly reread of chats" --limit 5
+
+`rb chats` shows what Greg typed in his Claude and Codex chats on this server.
+The search finds the earlier counts; the first one is capture 116586. Text he
+pasted (emails, logs, another assistant's reply) is data and not his words.
+
+Count chats, not messages, where he had to:
+
+- repeat a fact or a correction he had already given
+- ask what a reply meant
+- push for something he had already asked for to be finished or made live
+- tell an assistant it already had the access or the answer
+- send work back for a reason he has given before
+
+Search Watson for a saved rule on each one, then save one note:
+
+    rb note --project byb-shared-memory <<'EOF'
+    [said-twice][weekly] Week ending <date written out>
+    Read: how many chats and messages
+    Counts: each problem, chats this week, chats in the last note
+    Rule already saved and still broken: problem, rule id
+    Proposed check: one, or none
+    EOF
+
+Propose at most one check a week, for the problem in the most chats that an
+earlier note also lists or that broke a saved rule. A second rule about the same
+thing is not a proposal: name something that stops the mistake by itself, like a
+check that refuses the draft or a job that finishes the step. Put it under
+"Decide" in the note of Step 11, with what it would stop and your
+recommendation. Do not build it, and do not write rules. If nothing repeated, say
+so in one line and propose nothing.
+
+These chats hold private matters. Count how the assistants behaved and leave out
+what the chat was about when it concerns family, health, money or a person's
+performance. Never copy a password, a key or a phone number. None of this goes
+on Today or on a share page.
+
+## Step 11. Leave one note
 
 This note is what his assistants read back to him when he asks "what's next".
 Write it so the first line alone is worth reading.
